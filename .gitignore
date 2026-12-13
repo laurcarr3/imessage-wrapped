@@ -1,0 +1,23 @@
+# Your private data: never commit
+chat.db
+chat.db-shm
+chat.db-wal
+*.db
+*.db-shm
+*.db-wal
+contacts.vcf
+*.vcf
+ab/
+
+# Generated output (names, stats, quoted texts)
+wrapped_*.json
+wrapped_*.html
+story/
+
+# Reference image
+example.jpg
+
+# System / Python clutter
+.DS_Store
+__pycache__/
+*.pyc
