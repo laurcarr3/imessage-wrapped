@@ -17,7 +17,7 @@ W, H = 1080, 1920
 ap = argparse.ArgumentParser()
 ap.add_argument("html", nargs="?", default="wrapped_2026.html")
 ap.add_argument("--slides", help="comma-separated slide numbers (default: all)")
-ap.add_argument("--out", default="story")
+ap.add_argument("--out", help="output folder (default: story/, or story_<year>_<chat>/ for a group chat page)")
 ap.add_argument("--card", type=float, default=0.84, help="card width as a share of the story width")
 ap.add_argument("--blur", type=float, default=60, help="background blur radius in px")
 args = ap.parse_args()
@@ -50,8 +50,16 @@ def compose(flat_path, out_path):
 
 
 html = os.path.abspath(args.html)
-src = open(html, encoding="utf-8").read()
-count = len(re.findall(r'^add\("', src, re.M))
+if args.out is None:
+    stem = os.path.splitext(os.path.basename(html))[0]
+    args.out = "story" if stem == "wrapped_2026" else "story_" + stem.removeprefix("wrapped_")
+
+dom = subprocess.run([CHROME, "--headless=new", "--disable-gpu", "--virtual-time-budget=1500",
+                      "--dump-dom", f"file://{html}"], capture_output=True, text=True, check=True).stdout
+m = re.search(r'aria-label="Slide 1 of (\d+)"', dom)
+if not m:
+    sys.exit(f"error: couldn't find any slides in {args.html}")
+count = int(m.group(1))
 wanted = [int(x) for x in args.slides.split(",")] if args.slides else range(1, count + 1)
 flat_dir = os.path.join(args.out, "flat")
 os.makedirs(flat_dir, exist_ok=True)
