@@ -39,6 +39,8 @@ git clone https://github.com/lee1903/imessage-wrapped.git
 
 Check that the copied file is named exactly `chat.db` (not "chat copy.db").
 
+**Doing this for a group chat and want to include stickers & stickers stats?** Copy over the `StickerCache` folder the same way that `chat.db` was copied over. Make sure it is a copy: Messages needs the folder.
+
 > **Can't see the Library folder or chat.db?** Make sure you pasted the path exactly, including the `~` at the start.
 
 ## Step 2: Export your contacts (contacts.vcf) into the folder
@@ -60,11 +62,28 @@ Your folder should now contain `chat.db` and `contacts.vcf` alongside the script
 
 ## Step 4: Build your Wrapped
 
+**For all of your messages:**
+
 Paste:
 
 ```
 python3 wrapped.py
 ```
+
+**For an individual group chat:**
+
+Paste:
+
+```
+python3 wrapped.py --chat "<group chat name>"
+```
+
+For the group chat option, your name should be determined automatically, but you can also manually set it with the `--me` flag:
+
+```
+python3 wrapped.py --chat "<group chat name>" --me "<firstname lastname>"
+```
+
 
 It finds `chat.db` and `contacts.vcf` in the folder on its own and takes a few seconds. The first line it prints should say something like `contacts: 1061 phone/email keys`. If it says `no contacts.vcf found`, the contacts file isn't in the folder or has a different name.
 
@@ -125,6 +144,23 @@ AirDrop the ones you want to your phone and post them.
 - **Left on read:** you read their last message and sent nothing back, not even a tapback, for at least a day.
 - **Haha awards** count haha tapbacks and 😂/🤣 reactions, minus any you took back. "Funniest" = whose messages you laughed at most. "Biggest fans" = who laughed at yours most. Group chats are included.
 - **Latest-night texter** = most messages sent to you between midnight and 5am.
+
+**For group chats:**
+- Everyone in the chat is counted the same way, including you (shown by your name). Tapbacks still don't count as messages.
+- **Regulars:** awards that compare rates (reply speed, essayist, hype, and the "best hit rate" lines) only rank people who sent at least a quarter of an even share of the chat's messages (and at least 20).
+- **Most talkative** = most messages sent to the chat.
+- **Longest streak** = most days in a row with at least one message from anyone.
+- **Reply speed** is the typical (median) time from someone else's message to a person's next one. Gaps over 12 hours don't count, and you need at least 10 replies to be ranked.
+- **Latest-night texter** = most messages sent to the chat between midnight and 5am.
+- **Monologue** = the most texts in a row from one person with nobody else saying anything in between. A pause of more than 2 hours ends the run. "3+ in a row" counts how often someone sent at least three in a row.
+- **Essayist vs. one-worder** = highest and lowest average words per text (links don't count as words; you need at least 20 texts). **Longest text** is the single text with the most words.
+- **k. lol. ok.** counts texts that are *only* "k", "ok"/"okay" or "lol" (case-insensitive). The slide only shows up if someone sent at least 25.
+- **Hype person** = highest share of texts that contain "!!!" or are written in ALL CAPS (at least 5 letters).
+- **Signature emoji / word** = the emoji or word each person uses far more than the rest of the chat does, not just their most-used. An emoji needs at least 3 uses and a word at least 5. Words must be 3+ letters, and very common words are skipped.
+- **Most reactive** = most tapbacks given.
+- **Haha awards** count laughs between any two members, not just ones involving you. Laughing at your own message doesn't count. "Funniest" = whose messages got the most hahas. "Easiest crowd" = who gave the most.
+- **Sticker queen** counts every sticker someone used: sent on its own, stuck onto a message, or as a tapback. **Most reused stickers** need at least 2 uses. This slide only appears if you copied `StickerCache` (and someone used at least 5 stickers).
+- **Prime time** and the heat map show totals for the whole year. The headline is the single busiest weekday-and-hour, and the busiest day is counted separately.
 
 By default it covers this year. For a different year:
 

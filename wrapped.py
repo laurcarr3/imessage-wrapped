@@ -4,7 +4,7 @@
 Usage: python3 wrapped.py [--db chat.db] [--contacts PATH.abcddb ...] [--year 2026]
 Only aggregates leave this script (plus the 3 haha'd lines for the top-3 "Funniest").
 """
-import argparse, glob, json, os, re, sqlite3, sys
+import argparse, base64, glob, json, os, plistlib, re, sqlite3, subprocess, sys, tempfile
 from collections import Counter, defaultdict
 from datetime import datetime, timedelta
 
@@ -13,12 +13,26 @@ HAHA_EMOJI = {"😂", "🤣"}
 TAPBACK_NAMES = {2000: "❤️ Love", 2001: "👍 Like", 2002: "👎 Dislike", 2003: "😂 Haha",
                  2004: "‼️ Emphasize", 2005: "❓ Question", 2006: "Emoji", 2007: "Sticker"}
 LAUGHED_RE = re.compile(r'^Laughed at [“"](.*)[”"]\s*$', re.S)
+# group-chat text stats
+ANDROID_TAPBACK_RE = re.compile(r'^(Loved|Liked|Disliked|Emphasized|Questioned|Laughed at) [“"]')
+URL_RE = re.compile(r"https?://\S+|www\.\S+", re.I)
+WORD_RE = re.compile(r"[^\W\d_]+(?:['’][^\W\d_]+)*")
+FILLER = {"k": re.compile(r"k+"), "ok": re.compile(r"o+k+(?:a+y+)?"), "lol": re.compile(r"l(?:o+l+)+")}
+STOPWORDS = set("""the and for you that this with are was but not have just all what can get like your its it's
+i'm don't they from out about one there his her she him them were will would could should been had has did
+how when who why where yeah yes then than too also some just our we're you're that's there's i'll i've
+any more now here want know going gonna lol okay""".split())
 
 ap = argparse.ArgumentParser()
 ap.add_argument("--db", default="chat.db")
 ap.add_argument("--contacts", nargs="*", default=None)
 ap.add_argument("--year", type=int, default=2026)
-ap.add_argument("--out", default="wrapped_2026.json")
+ap.add_argument("--out", default=None,
+                help="output JSON path (default: wrapped_2026.json, or wrapped_<year>_<chat>.json with --chat)")
+ap.add_argument("--chat", help="analyze one group chat: its name (or part of it), or its ID; "
+                               "several IDs like 10,11 combine one conversation split across rows")
+ap.add_argument("--me", help="your name as it should appear in a group chat Wrapped "
+                             "(default: looked up from your own phone/email in contacts)")
 args = ap.parse_args()
 
 # ---------------------------------------------------------------- helpers
@@ -143,7 +157,7 @@ contacts = load_contacts(contact_paths)
 print(f"contacts: {len(contacts)} phone/email keys from {len(contact_paths)} db(s)", file=sys.stderr)
 
 # ---------------------------------------------------------------- load messages
-db = sqlite3.connect(f"file:{args.db}?mode=ro", uri=True)
+db = sqlite3.connect(f"file:{args.db}?mode=ro&immutable=1", uri=True)
 start = datetime(args.year, 1, 1)
 end = datetime(args.year + 1, 1, 1)
 S, E = to_apple_ns(start), to_apple_ns(end)
@@ -177,12 +191,55 @@ def chat_label(cid):
     firsts = [m.split(" ")[0] if not m[:1].isdigit() and "@" not in m else m for m in mem]
     return ", ".join(firsts[:3]) + (f" +{len(firsts) - 3}" if len(firsts) > 3 else "")
 
-rows = db.execute("""
+# ---------------------------------------------------------------- group chat selection
+def chat_error(msg):
+    print(f"error: {msg}", file=sys.stderr)
+    sys.exit(1)
+
+target_ids = None      # chat ROWIDs being analyzed in group mode
+target_label = None
+if args.chat:
+    counts = dict(db.execute("""
+      select cmj.chat_id, count(*) from message m join chat_message_join cmj on cmj.message_id = m.ROWID
+      where m.date >= ? and m.date < ? and coalesce(m.associated_message_type, 0) = 0 and m.item_type = 0
+      group by cmj.chat_id""", (S, E)))
+    groups = {cid: chat_label(cid) for cid, c in chats.items() if c["group"] and counts.get(cid)}
+    q = args.chat.strip()
+    if re.fullmatch(r"\d+(\s*,\s*\d+)*", q):  # IDs from the error message below
+        target_ids = [int(x) for x in q.split(",")]
+        missing = [i for i in target_ids if i not in groups]
+        if missing:
+            chat_error(f"no group chat with messages in {args.year} has ID {', '.join(map(str, missing))}")
+    else:
+        hits = ([c for c, l in groups.items() if l.lower() == q.lower() or chats[c]["ident"] == q]
+                or [c for c, l in groups.items() if q.lower() in l.lower()])
+        if not hits:
+            chat_error(f"no group chat with messages in {args.year} matches {q!r}")
+        if len(hits) > 1:
+            chat_error(f"more than one group chat matches {q!r}:\n"
+                       + "".join(f"  ID {c}: {groups[c]}  ({counts[c]:,} messages, {len(chat_members[c]) + 1} people)\n"
+                                 for c in sorted(hits, key=lambda c: -counts[c]))
+                       + "Pick one with --chat <ID>."
+                       + (" If they're the same conversation split across rows, combine them: "
+                          f"--chat {','.join(map(str, sorted(hits)))}" if len({groups[c] for c in hits}) == 1 else ""))
+        target_ids = hits
+    target_label = groups[target_ids[0]]
+    print(f"group chat: {target_label}  (chat rows {target_ids})", file=sys.stderr)
+
+if args.out is None:
+    if target_ids:
+        slug = re.sub(r"[^A-Za-z0-9]+", "-", target_label).lower()[:40].strip("-") or f"chat{target_ids[0]}"
+        args.out = f"wrapped_{args.year}_{slug}.json"
+    else:
+        args.out = "wrapped_2026.json"
+
+chat_filter = f" and cmj.chat_id in ({','.join('?' * len(target_ids))})" if target_ids else ""
+rows = db.execute(f"""
   select m.ROWID, m.guid, m.text, m.attributedBody, m.handle_id, m.is_from_me, m.date, m.date_read,
          m.associated_message_type, m.associated_message_guid, m.associated_message_emoji,
          m.item_type, cmj.chat_id
   from message m left join chat_message_join cmj on cmj.message_id = m.ROWID
-  where m.date >= ? and m.date < ? order by m.date""", (S, E)).fetchall()
+  where m.date >= ? and m.date < ?{chat_filter} order by m.date""", (S, E, *(target_ids or []))).fetchall()
 print(f"rows in {args.year}: {len(rows)}", file=sys.stderr)
 
 msgs = []          # real messages
@@ -207,6 +264,9 @@ for (rid, guid, text, ab, hid, me, date, dread, atype, aguid, aemoji, itype, cid
 
 msg_by_guid = {m["guid"]: m for m in msgs}
 print(f"messages: {len(msgs)}  reactions: {len(reactions)}  android laughs: {len(android_laughs)}", file=sys.stderr)
+if not msgs:
+    print(f"error: no messages found in {args.year}" + (f" in {target_label!r}" if target_ids else ""), file=sys.stderr)
+    sys.exit(1)
 
 def other_party(cid):
     mem = chat_members.get(cid)
@@ -266,9 +326,9 @@ days_with = defaultdict(set)
 for m in msgs:
     if m.get("peer"):
         days_with[m["peer"]].add(m["t"].date())
-streaks = []
-for p, ds in days_with.items():
-    ds = sorted(ds); best = cur = 1; bstart = cstart = ds[0]; bend = ds[0]
+def longest_run(dates):
+    """Longest run of consecutive days: {"days", "from", "to"}."""
+    ds = sorted(dates); best = cur = 1; bstart = cstart = ds[0]; bend = ds[0]
     for a, b in zip(ds, ds[1:]):
         if b - a == timedelta(days=1):
             cur += 1
@@ -276,7 +336,9 @@ for p, ds in days_with.items():
             cur = 1; cstart = b
         if cur > best:
             best, bstart, bend = cur, cstart, b
-    streaks.append({"name": p, "days": best, "from": bstart.isoformat(), "to": bend.isoformat()})
+    return {"days": best, "from": bstart.isoformat(), "to": bend.isoformat()}
+
+streaks = [{"name": p, **longest_run(ds)} for p, ds in days_with.items()]
 streaks.sort(key=lambda x: -x["days"])
 
 # ---------------------------------------------------------------- reply times (1:1)
@@ -429,6 +491,7 @@ for la in android_laughs:
             continue
         if m["text"] and q and (m["text"].strip() == q or m["text"].strip().startswith(q[:40])):
             target = m; break
+    la["target"] = target  # reused by group mode
     if target is not None:
         if target["me"] and la["who"]:
             fans[la["who"]] += 1; android_credited += 1
@@ -456,8 +519,8 @@ def award(counter, denom, k=5, min_denom=50):
 funny_count, funny_rate = award(funny, their_msgs)
 fans_count, fans_rate = award(fans, my_msgs_seen)
 
-def best_line(person):
-    cands = [g for g in funny_msgs[person]
+def best_line(person, pool=funny_msgs):
+    cands = [g for g in pool[person]
              if orig[g].get("text") and orig[g]["text"].replace("￼", "").strip()]
     if not cands:
         return None
@@ -466,6 +529,293 @@ def best_line(person):
 
 for r in funny_count[:3]:
     r["line"] = best_line(r["name"])
+
+# ---------------------------------------------------------------- stickers (group mode)
+GENERIC_STICKER_NAMES = {"", "Emoji", "Person"}
+STICKER_DIR = "StickerCache"  # copied from ~/Library/Messages, like chat.db (see README)
+
+def sticker_kind(pid):
+    if "genmoji" in pid:
+        return "genmoji"
+    if "UserGenerated" in pid:
+        return "photo"  # Live Stickers cut out of the sender's own photos
+    return "other"      # Memoji, sticker packs, …
+
+def sticker_name(desc):
+    """Genmoji prompt to show. Apple sometimes stores earlier drafts joined by commas
+    ("Angel flying, Redhead angel flying, baby angel"); the last part is the final prompt."""
+    d = (desc or "").split(",")[-1].strip()
+    d = re.sub(r"^Person\s+", "", d)
+    return None if d in GENERIC_STICKER_NAMES else d[:1].upper() + d[1:]
+
+def sticker_image(path, size=240):
+    """A sticker from the local StickerCache copy as a PNG data URI (None if missing or not on a Mac)."""
+    local = os.path.join(STICKER_DIR, re.sub(r"^.*?/StickerCache/", "", path or ""))
+    if not path or not os.path.exists(local):
+        return None
+    with tempfile.TemporaryDirectory() as tmp:
+        out = os.path.join(tmp, "s.png")
+        try:  # sips ships with macOS and reads HEIC (incl. animated stickers: first frame)
+            subprocess.run(["sips", "-s", "format", "png", "--resampleHeightWidthMax", str(size), local, "--out", out],
+                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=True)
+            return "data:image/png;base64," + base64.b64encode(open(out, "rb").read()).decode()
+        except (OSError, subprocess.CalledProcessError):
+            return None
+
+def sticker_stats():
+    """Who sends the most stickers (sent, stuck on a bubble, or as a tapback) and the most reused ones."""
+    if not os.path.isdir(STICKER_DIR):  # no copied StickerCache: leave the sticker slide out
+        print(f"note: no {STICKER_DIR}/ folder, so the sticker slide is skipped (see README)", file=sys.stderr)
+        return None
+    tables = {r[0] for r in db.execute("select name from sqlite_master where type='table'")}
+    if "attachment" not in tables or "is_sticker" not in {r[1] for r in db.execute("pragma table_info(attachment)")}:
+        return None
+    rows = db.execute(f"""
+      select m.is_from_me, m.handle_id, a.sticker_user_info, a.emoji_image_short_description, a.filename
+      from message m join chat_message_join j on j.message_id = m.ROWID
+      join message_attachment_join maj on maj.message_id = m.ROWID join attachment a on a.ROWID = maj.attachment_id
+      where a.is_sticker = 1 and m.date >= ? and m.date < ? and j.chat_id in ({','.join('?' * len(target_ids))})""",
+                      (S, E, *target_ids)).fetchall()
+    if not rows:
+        return None
+    by_person = defaultdict(Counter)
+    uses, names, files = Counter(), {}, {}
+    for me, hid, info, desc, path in rows:
+        try:
+            meta = plistlib.loads(info) if info else {}
+        except Exception:
+            meta = {}
+        who = ME if me else (pid(hid) or "Unknown")
+        by_person[who][sticker_kind(meta.get("pid") or "")] += 1
+        key = meta.get("shash") or path  # same image -> same hash, whoever sent it
+        if key:  # no fingerprint and no file: can't tell it apart from other stickers
+            uses[key] += 1
+        name = sticker_name(desc)
+        if name:
+            names.setdefault(key, name)
+        if path and os.path.exists(os.path.join(STICKER_DIR, re.sub(r"^.*?/StickerCache/", "", path))):
+            files.setdefault(key, path)
+    queen = sorted(({"name": p, "n": sum(c.values()), **{k: c[k] for k in ("genmoji", "photo", "other")}}
+                    for p, c in by_person.items()), key=lambda x: -x["n"])
+    reused = [{"n": n, "name": names.get(k), "image": sticker_image(files.get(k))}
+              for k, n in uses.most_common(3) if n >= 2]
+    print(f"stickers: {len(rows)} uses, {len(uses)} distinct, images from {STICKER_DIR}/", file=sys.stderr)
+    return {"total": len(rows), "queen": queen[:5], "reused": reused}
+
+# ---------------------------------------------------------------- group chat mode
+def my_name():
+    """The runner's name: --me, else their own phone/email (the accounts they send from) looked up
+    in contacts, else "Me"."""
+    if args.me and args.me.strip():
+        return args.me.strip()
+    cols = {r[1] for r in db.execute("pragma table_info(message)")}
+    found = Counter()
+    for col in ("destination_caller_id", "account"):
+        if col in cols:
+            for (v,) in db.execute(f"select {col} from message where is_from_me = 1 and {col} is not null "
+                                   f"order by ROWID desc limit 5000"):
+                found[norm_handle(re.sub(r"^[A-Za-z]:", "", v))] += 1
+    if "account_login" in {r[1] for r in db.execute("pragma table_info(chat)")}:
+        for (v,) in db.execute("select account_login from chat where account_login is not null"):
+            found[norm_handle(re.sub(r"^[A-Za-z]:", "", v))] += 1
+    for h, _ in found.most_common():
+        if h in contacts:
+            return contacts[h]
+    print("note: couldn't find your own name in contacts; showing you as \"Me\" (set it with --me \"Your Name\")",
+          file=sys.stderr)
+    return "Me"
+
+ME = my_name() if target_ids else "You"
+if target_ids:
+    print(f"you appear as: {ME}", file=sys.stderr)
+
+def sender(m):
+    return ME if m["me"] else (m["who"] or "Unknown")
+
+group = None
+if target_ids:
+    n_all = len(msgs)
+    by_sender = Counter(sender(m) for m in msgs)
+    first_seen = {}
+    for m in msgs:
+        first_seen.setdefault(sender(m), m["t"].date().isoformat())
+    # current members who never posted still count (they're lurking)
+    roster = set(by_sender) | {ME} | set().union(*(chat_members[c] for c in target_ids))
+    members = sorted(({"name": p, "n": by_sender.get(p, 0),
+                       "share": round(100 * by_sender.get(p, 0) / n_all, 1),
+                       "first": first_seen.get(p)} for p in roster),
+                     key=lambda x: (-x["n"], x["name"]))
+
+    # Rate-based awards (hype, essayist, reply speed, hit rates) 
+    # Only rank people with a significant share of messages
+    min_part = max(round(n_all / len(by_sender) / 4), 20)
+    regulars = {p for p, n in by_sender.items() if n >= min_part}
+
+    def regular(rows):
+        """Rows for regulars only (or everyone, if that would leave nobody)."""
+        return [r for r in rows if r["name"] in regulars] or rows
+
+    def g_award(counter, denom, k=5):
+        """Like award(), but the by-rate list only ranks regulars."""
+        by_count, _ = award(counter, denom, k=k, min_denom=0)
+        rows = [{"name": p, "n": n, "denom": denom[p], "rate": round(100 * n / denom[p], 2)}
+                for p, n in counter.items() if denom.get(p)]
+        return by_count, sorted(regular(rows), key=lambda x: -x["rate"])[:k]
+
+    active_days = {m["t"].date() for m in msgs}
+
+    # response time: gap from someone else's message to this member's next message (≤ 12h)
+    resp = defaultdict(list)
+    for a, b in zip(msgs, msgs[1:]):
+        if sender(a) != sender(b):
+            g = (b["t"] - a["t"]).total_seconds()
+            if 0 <= g <= MAXGAP:
+                resp[sender(b)].append(g)
+    g_reply = sorted(regular([{"name": p, "median_s": median(v), "n": len(v)}
+                              for p, v in resp.items() if len(v) >= 10]), key=lambda x: x["median_s"])
+
+    g_night = Counter(sender(m) for m in msgs if m["t"].hour < 5)
+
+    emo_all, emo_by = Counter(), defaultdict(Counter)
+    for m in msgs:
+        e = emojis(m["text"])
+        emo_all.update(e); emo_by[sender(m)].update(e)
+
+    tap_all, tap_givers = Counter(), Counter()
+    for r in reactions:
+        if r["type"] < 3000:
+            tap_all[tap_label(r)] += 1
+            tap_givers[ME if r["me"] else (r["who"] or "Unknown")] += 1
+
+    # haha awards between any two members
+    g_funny, g_fans, g_funny_msgs = Counter(), Counter(), defaultdict(list)
+    for reactor, gid in haha_edges:
+        o = orig.get(gid)
+        if not o:
+            continue
+        author = ME if o["me"] else o["who"]
+        rx = ME if reactor == "ME" else reactor
+        if author and rx and author != rx:
+            g_funny[author] += 1; g_fans[rx] += 1; g_funny_msgs[author].append(gid)
+    for la in android_laughs:
+        t = la.get("target")
+        if t is not None and la["who"] and sender(t) != la["who"]:
+            g_funny[sender(t)] += 1; g_fans[la["who"]] += 1
+    g_funny_count, g_funny_rate = g_award(g_funny, by_sender)
+    g_fans_count, g_fans_rate = g_award(g_fans, {p: n_all - by_sender.get(p, 0) for p in g_fans})
+    for r in g_funny_count[:3]:
+        r["line"] = best_line(r["name"], g_funny_msgs)
+
+    # monologues: runs of consecutive messages from one sender (a pause over 2h ends the run)
+    runs, cur = [], [msgs[0]]
+    for a, b in zip(msgs, msgs[1:]):
+        if sender(b) == sender(a) and (b["t"] - a["t"]).total_seconds() <= 2 * 3600:
+            cur.append(b)
+        else:
+            runs.append(cur); cur = [b]
+    runs.append(cur)
+    monologues = [{"name": sender(r[0]), "n": len(r), "date": r[0]["t"].date().isoformat(),
+                   "minutes": round((r[-1]["t"] - r[0]["t"]).total_seconds() / 60)}
+                  for r in sorted(runs, key=lambda r: (-len(r), r[0]["t"]))[:5]]
+    bursts = Counter(sender(r[0]) for r in runs if len(r) >= 3)
+    multi_texters = [{"name": p, "n": n, "rate": round(100 * n / by_sender[p], 1)} for p, n in bursts.most_common(5)]
+
+    # text style: length, k/ok/lol, hype, and the words each person uses
+    words_n, text_n = defaultdict(list), Counter()
+    filler = defaultdict(Counter)
+    hype_msgs, bang3, caps, bangs = Counter(), Counter(), Counter(), Counter()
+    word_by = defaultdict(Counter)
+    longest = None
+    for m in msgs:
+        t = m["text"]
+        if not t or ANDROID_TAPBACK_RE.match(t):
+            continue
+        p = sender(m)
+        clean = URL_RE.sub(" ", t)  # a pasted link isn't an essay
+        ws = WORD_RE.findall(clean)
+        text_n[p] += 1
+        words_n[p].append(len(ws))
+        if longest is None or len(ws) > longest[1]:
+            longest = (m, len(ws))
+        bare = re.sub(r"[^\w\s]", "", t.lower()).strip()
+        for kind, rx in FILLER.items():
+            if rx.fullmatch(bare):
+                filler[p][kind] += 1
+        letters = "".join(c for c in clean if c.isalpha())
+        is_caps = len(letters) >= 5 and letters.isupper()
+        caps[p] += is_caps
+        bang3[p] += "!!!" in clean
+        bangs[p] += clean.count("!")
+        hype_msgs[p] += is_caps or "!!!" in clean
+        word_by[p].update(w for w in (w.lower().replace("’", "'") for w in ws) if len(w) >= 3 and w not in STOPWORDS)
+
+    lengths = sorted(regular([{"name": p, "avg_words": round(sum(v) / len(v), 1), "n": len(v)}
+                              for p, v in words_n.items() if len(v) >= 20]), key=lambda x: -x["avg_words"])
+    longest_msg = None
+    if longest and longest[1]:
+        m, n = longest
+        snippet = m["text"].strip()
+        longest_msg = {"name": sender(m), "words": n, "date": m["t"].date().isoformat(),
+                       "text": snippet if len(snippet) <= 220 else snippet[:220].rsplit(" ", 1)[0] + "…"}
+    filler_rows = sorted(({"name": p, "n": sum(c.values()), "k": c["k"], "ok": c["ok"], "lol": c["lol"],
+                           "rate": round(100 * sum(c.values()) / text_n[p], 1)} for p, c in filler.items()),
+                         key=lambda x: -x["n"])
+    hype_rows = [{"name": p, "rate": round(100 * hype_msgs[p] / text_n[p], 1), "msgs": hype_msgs[p],
+                  "bang3": bang3[p], "caps": caps[p], "bangs": bangs[p]}
+                 for p in text_n if hype_msgs[p]]
+    hype_rows = sorted(regular(hype_rows), key=lambda x: (-x["rate"], -x["msgs"]))
+
+    def signature(by_person, min_n):
+        """Each person's most over-used token compared with everyone else in the chat (smoothed rate ratio)."""
+        total = Counter()
+        for c in by_person.values():
+            total.update(c)
+        N = sum(total.values())
+        rows = []
+        for p, c in by_person.items():
+            Np = sum(c.values()); Nr = N - Np
+            best = None
+            for tok, n in c.items():
+                if n < min_n:
+                    continue
+                lift = (n / Np) / ((total[tok] - n + 1) / (Nr + 1))
+                if best is None or (lift, n) > (best[2], best[1]):
+                    best = (tok, n, lift)
+            if best:
+                rows.append({"name": p, "token": best[0], "n": best[1], "others": total[best[0]] - best[1],
+                             "lift": round(best[2], 1)})
+        return sorted(rows, key=lambda x: -by_sender[x["name"]])
+
+    stickers = sticker_stats()
+
+    group = {
+        "name": target_label,
+        "members": members,
+        "min_participation": round(min_part),
+        "posters": len(by_sender),
+        "active_days": len(active_days),
+        "streak": longest_run(active_days),
+        "reply": {"median_s": median([g for v in resp.values() for g in v]), "people": g_reply},
+        "night": [{"name": p, "n": n, "share": round(100 * n / by_sender[p], 1)} for p, n in g_night.most_common(5)],
+        "emoji": emo_all.most_common(10),
+        "emoji_by": [{"name": p, "emoji": emo_by[p].most_common(1)[0][0], "n": emo_by[p].most_common(1)[0][1]}
+                     for p, _ in by_sender.most_common() if emo_by[p]][:8],
+        "tapbacks": tap_all.most_common(8),
+        "tapbacks_total": sum(tap_all.values()),
+        "tap_givers": [{"name": p, "n": n} for p, n in tap_givers.most_common(5)],
+        "monologues": monologues,
+        "multi_texters": multi_texters,
+        "lengths": lengths,
+        "longest_msg": longest_msg,
+        "filler": filler_rows[:5],
+        "hype": hype_rows[:5],
+        "sig_emoji": signature(emo_by, 3)[:8],
+        "sig_words": signature(word_by, 5)[:8],
+        "stickers": stickers,
+        "haha": {"funny_count": g_funny_count, "funny_rate": g_funny_rate,
+                 "fans_count": g_fans_count, "fans_rate": g_fans_rate,
+                 "edges": len(haha_edges), "unlinked": unlinked},
+    }
 
 # ---------------------------------------------------------------- output
 def pair(lst):
@@ -493,6 +843,17 @@ out = {
              "edges": len(haha_edges), "unlinked": unlinked,
              "android_laughs": len(android_laughs), "android_credited": android_credited},
 }
+if group:
+    # drop the "me vs. each person" stats
+    for k in ("top_people", "top_groups", "streaks", "reply", "reply_people", "left_on_read", "night",
+              "emoji_me", "emoji_them", "tap_me", "tap_them", "haha"):
+        out.pop(k)
+    for k in ("people", "groups", "tapbacks_sent", "tapbacks_received", "my_night_msgs", "sent", "received"):
+        out["totals"].pop(k)
+    for k in ("by_month", "by_weekday", "by_hour"):  # totals only: no "you vs. them" split
+        out[k] = [{"n": d["sent"] + d["received"]} for d in out[k]]
+    out["mode"] = "group"
+    out["group"] = group
 with open(args.out, "w") as f:
     json.dump(out, f, ensure_ascii=False, indent=1, default=str)
 print(f"wrote {args.out}", file=sys.stderr)
